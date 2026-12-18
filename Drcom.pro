@@ -1,9 +1,13 @@
-# 吉林大学校园网认证客户端 (Dr.COM)
-# 可用 qmake 构建：qmake Drcom.pro && nmake（MSVC）或 mingw32-make（MinGW）
+# 吉林大学校园网认证客户端 (Dr.COM) — 跨平台 qmake 工程
+#
+# Windows: qmake Drcom.pro && nmake            (MSVC)
+#          qmake Drcom.pro && mingw32-make     (MinGW)
+# macOS:   qmake Drcom.pro && make
+# Linux:   qmake6 Drcom.pro && make
+
 QT += core gui widgets network
 
 CONFIG += c++17
-CONFIG -= app_bundle
 
 TARGET = DrcomJLU
 TEMPLATE = app
@@ -14,12 +18,16 @@ SOURCES += \
     main.cpp \
     Drcom.cpp \
     DrcomClient.cpp \
-    NavDialog.cpp
+    NavDialog.cpp \
+    Platform.cpp \
+    SecretStore.cpp
 
 HEADERS += \
     Drcom.h \
     DrcomClient.h \
-    NavDialog.h
+    NavDialog.h \
+    Platform.h \
+    SecretStore.h
 
 FORMS += \
     Drcom.ui
@@ -27,4 +35,13 @@ FORMS += \
 RESOURCES += \
     Drcom.qrc
 
-RC_ICONS = app.ico
+win32 {
+    RC_ICONS = app.ico
+    LIBS += -ladvapi32 -lcrypt32
+}
+
+macx {
+    CONFIG += app_bundle
+    QMAKE_TARGET_BUNDLE_PREFIX = com.jlu
+    QMAKE_BUNDLE = drcomjlu
+}

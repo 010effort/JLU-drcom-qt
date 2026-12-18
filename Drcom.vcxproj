@@ -106,7 +106,11 @@
     <ClCompile Include="Drcom.cpp"/>
     <ClCompile Include="DrcomClient.cpp"/>
     <ClCompile Include="NavDialog.cpp"/>
+    <ClCompile Include="Platform.cpp"/>
+    <ClCompile Include="SecretStore.cpp"/>
     <ClCompile Include="main.cpp"/>
+    <ClInclude Include="Platform.h"/>
+    <ClInclude Include="SecretStore.h"/>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Condition="Exists('$(QtMsBuild)\qt.targets')">

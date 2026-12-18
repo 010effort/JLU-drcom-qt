@@ -50,7 +50,7 @@ private:
     void cancelReconnect();
     bool hasSavedCredentials() const;
     void loadSettings();
-    void saveCredentials();
+    bool saveCredentials();       // 保存凭据（密码加密存储，失败返回 false）
     void saveCheckStates();
     void detectMac();
     DrcomConfig buildConfig() const;
@@ -63,13 +63,8 @@ private:
     void setKeepAwakeState();      // 应用/清除系统保持唤醒（三模式：无限/时长/直到）
     void updateAwakeModeControls();// 按模式显示/启用对应输入控件
     void updateAwakeHint();        // 刷新剩余时间/目标时刻提示
-    void setAutoStart(bool on);    // 开机自启：计划任务（快）优先，失败回退 Run 键
-    bool taskExists();             // 「登录时触发」计划任务是否已存在
-    bool runKeyExists();           // HKCU\Run 启动项是否已存在
-    bool createTask();             // 创建登录触发计划任务（XML 导入）
-    static QString currentUserSid();// 当前用户 SID（写入任务 XML）
+    void setAutoStart(bool on);    // 开机自启（跨平台，见 Platform.cpp）
     void applyTheme();             // 按配置/系统主题加载浅色或深色样式表
-    static bool isSystemDarkMode();// Windows 系统主题是否为深色
     static QIcon makeAppIcon();
 
     Ui::DrcomClass ui;

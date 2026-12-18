@@ -28,19 +28,9 @@
 #include <QFileInfo>
 #include <QCoreApplication>
 #include <QDateTime>
-#include <QProcess>
 
-#ifdef Q_OS_WIN
-#define NOMINMAX
-#include <windows.h>
-#include <shlobj.h>
-#include <objbase.h>
-#include <shobjidl.h>
-#include <sddl.h>
-#include <string>
-#include <vector>
-#pragma comment(lib, "advapi32.lib")
-#endif
+#include "Platform.h"
+#include "SecretStore.h"
 
 namespace {
 
@@ -97,8 +87,17 @@ Drcom::Drcom(QWidget *parent)
             ui.chkRemember->setChecked(true);
     });
     connect(ui.chkRemember, &QCheckBox::toggled, this, [this](bool on) {
-        if (!on)
+        if (!on) {
             ui.chkAuto->setChecked(false);
+            // 取消“记住密码”立即清除已保存的加密密码与系统钥匙串条目
+            if (m_settings.contains(QStringLiteral("conf/passwordEnc"))
+                || m_settings.contains(QStringLiteral("conf/password"))) {
+                m_settings.remove(QStringLiteral("conf/passwordEnc"));
+                m_settings.remove(QStringLiteral("conf/password"));
+                m_settings.sync();
+                SecretStore::forget();
+            }
+        }
     });
     connect(ui.chkReconnect, &QCheckBox::toggled, this, [this](bool on) {
         if (!on)
@@ -215,14 +214,17 @@ Drcom::Drcom(QWidget *parent)
 
     setUiState(StateOffline);
 
-    // 首次运行提示（明文保存密码，与官方客户端行为一致）
+    // 首次运行提示（密码加密保存说明）
     if (!m_settings.value(QStringLiteral("conf/warningSeen"), false).toBool()) {
         m_settings.setValue(QStringLiteral("conf/warningSeen"), true);
         m_settings.sync();
         QMessageBox::information(
             this, QStringLiteral("提示"),
-            QStringLiteral("本程序在勾选「记住密码」时将以明文形式保存账号密码，"
-                           "仅供本机使用，请勿在公共电脑上勾选。\n\n"
+            QStringLiteral("勾选「记住密码」时，密码会加密保存：\n"
+                           "· Windows：DPAPI（绑定当前 Windows 用户）\n"
+                           "· macOS：系统登录钥匙串\n"
+                           "· Linux：系统密钥环（secret-tool），无则使用本机密钥文件加密\n"
+                           "仅当前系统用户可解密，请勿将配置文件复制到公共电脑。\n\n"
                            "MAC 地址请填写 12 位小写十六进制，可点击「自动获取」。"));
     }
 
@@ -242,24 +244,27 @@ void Drcom::closeEvent(QCloseEvent *event)
         event->accept();
         return;
     }
-    // 关闭按钮 = 最小化到托盘
+    // 关闭按钮 = 最小化到托盘；系统无托盘（部分 Linux 桌面）时直接退出
+    if (!QSystemTrayIcon::isSystemTrayAvailable()) {
+        event->accept();
+        return;
+    }
     event->ignore();
     hide();
-    if (QSystemTrayIcon::isSystemTrayAvailable())
-        showTrayMessage(QStringLiteral("吉林大学校园网认证客户端"),
-                        QStringLiteral("程序仍在后台运行，双击托盘图标可显示主界面。"));
+    showTrayMessage(QStringLiteral("吉林大学校园网认证客户端"),
+                    QStringLiteral("程序仍在后台运行，双击托盘图标可显示主界面。"));
 }
 
 void Drcom::changeEvent(QEvent *event)
 {
     QMainWindow::changeEvent(event);
     // 最小化按钮同样隐藏到托盘（认证需持续发送心跳包，保持后台运行）
-    if (event->type() == QEvent::WindowStateChange && isMinimized()) {
+    if (event->type() == QEvent::WindowStateChange && isMinimized()
+        && QSystemTrayIcon::isSystemTrayAvailable()) {
         QTimer::singleShot(0, this, [this] {
             hide();
-            if (QSystemTrayIcon::isSystemTrayAvailable())
-                showTrayMessage(QStringLiteral("吉林大学校园网认证客户端"),
-                                QStringLiteral("已最小化到托盘，认证连接保持运行。"));
+            showTrayMessage(QStringLiteral("吉林大学校园网认证客户端"),
+                            QStringLiteral("已最小化到托盘，认证连接保持运行。"));
         });
     }
 }
@@ -299,9 +304,12 @@ bool Drcom::attemptLogin(bool silent, bool fromReconnect)
     if (!fromReconnect)
         cancelReconnect();
 
-    // 保存选项与凭据
-    saveCredentials();
+    // 保存选项与凭据（密码加密存储）
+    const bool saved = saveCredentials();
     saveCheckStates();
+    if (!saved && ui.chkRemember->isChecked() && !silent)
+        QMessageBox::warning(this, QStringLiteral("提示"),
+                             QStringLiteral("密码加密保存失败，本次密码未写入配置文件。"));
 
     m_client->startLogin(account, password, QByteArray::fromHex(mac.toLatin1()), buildConfig());
     return true;
@@ -430,7 +438,9 @@ void Drcom::onClientLoginFailed(int code, const QString &message)
     const bool credentialError = (code == DrcomClient::ErrWrongPass);
     if (credentialError) {
         m_settings.remove(QStringLiteral("conf/password"));
+        m_settings.remove(QStringLiteral("conf/passwordEnc"));
         m_settings.sync();
+        SecretStore::forget();
     }
 
     if (m_reconnectArmed) {
@@ -592,7 +602,29 @@ void Drcom::detectMac()
 void Drcom::loadSettings()
 {
     ui.editAccount->setText(m_settings.value(QStringLiteral("conf/account")).toString());
-    ui.editPassword->setText(m_settings.value(QStringLiteral("conf/password")).toString());
+
+    // 密码：新格式为加密 token（conf/passwordEnc），跨平台由 SecretStore 解密；
+    // 旧版明文 conf/password 自动迁移为加密存储并删除明文
+    QString password;
+    const QString token = m_settings.value(QStringLiteral("conf/passwordEnc")).toString();
+    if (SecretStore::isToken(token)) {
+        password = SecretStore::decrypt(token);
+    } else if (m_settings.contains(QStringLiteral("conf/password"))) {
+        const QString legacy = m_settings.value(QStringLiteral("conf/password")).toString();
+        password = legacy;
+        if (!legacy.isEmpty()) {
+            const QString newToken = SecretStore::encrypt(legacy);
+            if (!newToken.isEmpty()) {
+                m_settings.setValue(QStringLiteral("conf/passwordEnc"), newToken);
+                m_settings.remove(QStringLiteral("conf/password"));
+                m_settings.sync();
+            }
+        } else {
+            m_settings.remove(QStringLiteral("conf/password"));
+            m_settings.sync();
+        }
+    }
+    ui.editPassword->setText(password);
     ui.editMac->setText(m_settings.value(QStringLiteral("conf/mac")).toString());
     ui.chkRemember->setChecked(m_settings.value(QStringLiteral("conf/remember"), false).toBool());
     ui.chkAuto->setChecked(m_settings.value(QStringLiteral("conf/autoLogin"), false).toBool());
@@ -611,7 +643,7 @@ void Drcom::loadSettings()
     ui.chkAwakeDisplay->setChecked(m_settings.value(QStringLiteral("conf/keepDisplay"), false).toBool());
     ui.chkAutoStart->setChecked(
         m_settings.value(QStringLiteral("conf/autoStart"), false).toBool()
-        && (taskExists() || runKeyExists()));
+        && Platform::isAutoStartEnabled());
 
     ui.appSubLabel->setText(QStringLiteral("Dr.COM 校园网认证客户端 · 服务器 %1:%2")
                                 .arg(m_settings.value(QStringLiteral("conf/server"),
@@ -619,15 +651,26 @@ void Drcom::loadSettings()
                                 .arg(m_settings.value(QStringLiteral("conf/port"), kDefaultPort).toInt()));
 }
 
-void Drcom::saveCredentials()
+bool Drcom::saveCredentials()
 {
     m_settings.setValue(QStringLiteral("conf/account"), ui.editAccount->text().trimmed());
-    if (ui.chkRemember->isChecked())
-        m_settings.setValue(QStringLiteral("conf/password"), ui.editPassword->text());
-    else
-        m_settings.remove(QStringLiteral("conf/password"));
+    m_settings.remove(QStringLiteral("conf/password"));   // 不再写入明文密码
+    bool ok = true;
+    if (ui.chkRemember->isChecked()) {
+        const QString token = SecretStore::encrypt(ui.editPassword->text());
+        if (token.isEmpty()) {
+            m_settings.remove(QStringLiteral("conf/passwordEnc"));
+            ok = false;
+        } else {
+            m_settings.setValue(QStringLiteral("conf/passwordEnc"), token);
+        }
+    } else {
+        m_settings.remove(QStringLiteral("conf/passwordEnc"));
+        SecretStore::forget();
+    }
     m_settings.setValue(QStringLiteral("conf/mac"), normalizeMac(ui.editMac->text()));
     m_settings.sync();
+    return ok;
 }
 
 void Drcom::saveCheckStates()
@@ -722,12 +765,10 @@ void Drcom::showTrayMessage(const QString &title, const QString &msg,
 // ------------------------------------------------------------------
 void Drcom::setKeepAwakeState()
 {
-    // 先停表并清除之前的保持状态
+    // 先停表并释放之前的保持状态（跨平台，见 Platform.cpp）
     if (m_awakeTimer)
         m_awakeTimer->stop();
-#ifdef Q_OS_WIN
-    SetThreadExecutionState(ES_CONTINUOUS);
-#endif
+    Platform::setKeepAwake(false, false);
 
     if (!ui.chkAwake->isChecked()) {
         updateAwakeHint();          // 显示「未启用」
@@ -745,12 +786,9 @@ void Drcom::setKeepAwakeState()
         m_awakeEnd = end;
     }
 
-#ifdef Q_OS_WIN
-    EXECUTION_STATE es = ES_CONTINUOUS | ES_SYSTEM_REQUIRED; // 防止系统睡眠
-    if (ui.chkAwakeDisplay->isChecked())
-        es |= ES_DISPLAY_REQUIRED;      // 防止屏幕熄灭
-    SetThreadExecutionState(es);
-#endif
+// 应用系统保持唤醒（Windows: SetThreadExecutionState；
+// macOS: caffeinate；Linux: systemd-inhibit）
+    Platform::setKeepAwake(true, ui.chkAwakeDisplay->isChecked());
 
     updateAwakeHint();
     if (mode != 0 && m_awakeTimer)
@@ -818,226 +856,32 @@ void Drcom::onAwakeTick()
 }
 
 // ------------------------------------------------------------------
-// 开机自启：优先创建「登录时触发」的计划任务（由任务计划服务在登录
-// 瞬间启动，且设置较高优先级，比 Explorer 的启动目录快得多）；
-// 若权限不足创建失败，则回退到 HKCU\Run 注册表项。
+// 开机自启（跨平台，具体实现见 Platform.cpp）
+//   Windows: 登录时触发计划任务（失败回退 HKCU\Run）
+//   macOS:   ~/Library/LaunchAgents/com.jlu.drcomjlu.plist（RunAtLoad）
+//   Linux:   ~/.config/autostart/drcom-jlu.desktop（XDG Autostart）
 // ------------------------------------------------------------------
 void Drcom::setAutoStart(bool on)
 {
-#ifdef Q_OS_WIN
-    const QString kTask = QStringLiteral("Drcom JLU Autostart");
-    const QString kRunKeyPath = QStringLiteral(
-        "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows"
-        "\\CurrentVersion\\Run");
-
-    // 迁移：清理旧版启动目录快捷方式，避免启动两份
-    QFile::remove(
-        QStandardPaths::writableLocation(QStandardPaths::ApplicationsLocation)
-        + QStringLiteral("/Startup/吉林大学校园网认证.lnk"));
-
-    QSettings runKey(kRunKeyPath, QSettings::NativeFormat);
-
-    if (!on) {
-        // 删除计划任务（不存在时 schtasks 返回非 0，忽略）
-        QProcess delTask;
-        delTask.start(QStringLiteral("schtasks"),
-                      {QStringLiteral("/Delete"), QStringLiteral("/TN"),
-                       kTask, QStringLiteral("/F")});
-        delTask.waitForFinished(15000);
-        delTask.readAllStandardOutput();
-        delTask.readAllStandardError();
-        runKey.remove(QStringLiteral("DrcomJLU"));
-        runKey.sync();
-        return;
-    }
-
-    if (createTask()) {                 // 首选：计划任务
-        runKey.remove(QStringLiteral("DrcomJLU"));    // 避免双启动
-        runKey.sync();
-        return;
-    }
-
-    // 回退：HKCU Run 注册表项（普通用户也可写，无需提权）
-    runKey.setValue(QStringLiteral("DrcomJLU"),
-                    QDir::toNativeSeparators(
-                        QCoreApplication::applicationFilePath()));
-    runKey.sync();
-#endif
-}
-
-// 计划任务是否已存在
-bool Drcom::taskExists()
-{
-#ifdef Q_OS_WIN
-    QProcess p;
-    p.start(QStringLiteral("schtasks"),
-            {QStringLiteral("/Query"), QStringLiteral("/TN"),
-             QStringLiteral("Drcom JLU Autostart")});
-    if (!p.waitForFinished(12000))
-        return false;
-    p.readAllStandardOutput();
-    p.readAllStandardError();
-    return p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
-#else
-    return false;
-#endif
-}
-
-// HKCU Run 注册表项是否存在
-bool Drcom::runKeyExists()
-{
-#ifdef Q_OS_WIN
-    QSettings runKey(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft"
-                                    "\\Windows\\CurrentVersion\\Run"),
-                     QSettings::NativeFormat);
-    return runKey.contains(QStringLiteral("DrcomJLU"));
-#else
-    return false;
-#endif
-}
-
-// 当前用户 SID（写入任务 XML，避免用户名编码/域名问题）
-QString Drcom::currentUserSid()
-{
-#ifdef Q_OS_WIN
-    HANDLE token = nullptr;
-    QString sid;
-    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
-        DWORD size = 0;
-        GetTokenInformation(token, TokenUser, nullptr, 0, &size);
-        if (size > 0) {
-            std::vector<char> buf(size);
-            if (GetTokenInformation(token, TokenUser, buf.data(), size, &size)) {
-                const TOKEN_USER *tu =
-                    reinterpret_cast<const TOKEN_USER *>(buf.data());
-                LPWSTR str = nullptr;
-                if (ConvertSidToStringSidW(tu->User.Sid, &str)) {
-                    sid = QString::fromWCharArray(str);
-                    LocalFree(str);
-                }
-            }
-        }
-        CloseHandle(token);
-    }
-    return sid;
-#else
-    return QString();
-#endif
-}
-
-// 创建登录触发计划任务（XML 导入，UTF-16 编码，路径含中文安全）
-bool Drcom::createTask()
-{
-#ifdef Q_OS_WIN
-    if (taskExists())
-        return true;
-
-    const QString sid = currentUserSid();
-    if (sid.isEmpty())
-        return false;
-
-    const QString exe = QDir::toNativeSeparators(
-        QCoreApplication::applicationFilePath());
-    const QString workDir = QDir::toNativeSeparators(
-        QCoreApplication::applicationDirPath());
-
-    const QString xml = QStringLiteral(
-        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>"
-        "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">"
-        "<RegistrationInfo><Author>Drcom JLU Client</Author>"
-        "<Description>吉林大学校园网认证客户端开机自动启动</Description>"
-        "</RegistrationInfo>"
-        "<Triggers><LogonTrigger><Enabled>true</Enabled>"
-        "<UserId>%1</UserId></LogonTrigger></Triggers>"
-        "<Principals><Principal id=\"Author\"><UserId>%1</UserId>"
-        "<LogonType>InteractiveToken</LogonType>"
-        "<RunLevel>LeastPrivilege</RunLevel></Principal></Principals>"
-        "<Settings>"
-        "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"
-        "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"
-        "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"
-        "<AllowHardTerminate>true</AllowHardTerminate>"
-        "<StartWhenAvailable>true</StartWhenAvailable>"
-        "<RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>"
-        "<IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd>"
-        "<RestartOnIdle>false</RestartOnIdle></IdleSettings>"
-        "<AllowStartOnDemand>true</AllowStartOnDemand>"
-        "<Enabled>true</Enabled><Hidden>false</Hidden>"
-        "<RunOnlyIfIdle>false</RunOnlyIfIdle><WakeToRun>false</WakeToRun>"
-        "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"
-        "<Priority>4</Priority>"
-        "</Settings>"
-        "<Actions Context=\"Author\"><Exec><Command>%2</Command>"
-        "<WorkingDirectory>%3</WorkingDirectory></Exec></Actions>"
-        "</Task>")
-                            .arg(sid, exe, workDir);
-
-    // utf-16le + BOM 写入临时文件（schtasks /XML 的推荐编码）
-    const QString xmlPath =
-        QDir::tempPath() + QStringLiteral("/drcom_autostart.xml");
-    QFile f(xmlPath);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
-        return false;
-    QByteArray bytes;
-    bytes.append('\xFF');
-    bytes.append('\xFE');
-    const std::u16string u16 = xml.toStdU16String();
-    for (char16_t c : u16) {
-        bytes.append(static_cast<char>(c & 0xFF));
-        bytes.append(static_cast<char>((c >> 8) & 0xFF));
-    }
-    f.write(bytes);
-    f.close();
-
-    QProcess proc;
-    proc.start(QStringLiteral("schtasks"),
-               {QStringLiteral("/Create"), QStringLiteral("/XML"),
-                QDir::toNativeSeparators(xmlPath), QStringLiteral("/TN"),
-                QStringLiteral("Drcom JLU Autostart"), QStringLiteral("/F")});
-    const bool ok = proc.waitForFinished(20000)
-                    && proc.exitStatus() == QProcess::NormalExit
-                    && proc.exitCode() == 0;
-    proc.readAllStandardOutput();
-    proc.readAllStandardError();
-    QFile::remove(xmlPath);
-
-    if (!ok)
+    if (!Platform::setAutoStart(on))
         showTrayMessage(QStringLiteral("开机自启"),
-                        QStringLiteral("计划任务创建失败，已改用注册表启动项。"),
+                        on ? QStringLiteral("设置开机自启失败，请检查系统权限。")
+                           : QStringLiteral("关闭开机自启失败。"),
                         QSystemTrayIcon::Warning);
-    return ok;
-#else
-    return false;
-#endif
 }
-
 // ------------------------------------------------------------------
 // 界面主题：按配置/系统主题加载浅色或深色样式表
 //   conf/theme: 0=跟随系统  1=浅色  2=深色
 // ------------------------------------------------------------------
-bool Drcom::isSystemDarkMode()
-{
-#ifdef Q_OS_WIN
-    QSettings reg(
-        QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows"
-                       "\\CurrentVersion\\Themes\\Personalize"),
-        QSettings::NativeFormat);
-    return reg.value(QStringLiteral("AppsUseLightTheme"), 1).toInt() == 0;
-#else
-    return false;
-#endif
-}
-
 void Drcom::applyTheme()
 {
     const int theme = m_settings.value(QStringLiteral("conf/theme"), 0).toInt();
-    const bool dark = (theme == 2) || (theme == 0 && isSystemDarkMode());
+    const bool dark = (theme == 2) || (theme == 0 && Platform::isSystemDarkMode());
     QFile f(dark ? QStringLiteral(":/Drcom/style_dark.qss")
                  : QStringLiteral(":/Drcom/style.qss"));
     if (f.open(QIODevice::ReadOnly | QIODevice::Text))
         qApp->setStyleSheet(QString::fromUtf8(f.readAll()));
 }
-
 // ------------------------------------------------------------------
 // 应用图标（运行时绘制，蓝色圆角方块 + “吉”字）
 // ------------------------------------------------------------------
@@ -1057,7 +901,8 @@ QIcon Drcom::makeAppIcon()
     path.addRoundedRect(QRectF(2, 2, 60, 60), 14, 14);
     p.fillPath(path, grad);
 
-    QFont font(QStringLiteral("Microsoft YaHei"));
+    QFont font;
+    font.setFamilies(Platform::iconFontFamilies());
     font.setPixelSize(40);
     font.setBold(true);
     p.setFont(font);
