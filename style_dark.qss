@@ -226,10 +226,9 @@ QComboBox::drop-down {
 }
 
 QComboBox::down-arrow {
-    image: none;
-    border-left: 5px solid transparent;
-    border-right: 5px solid transparent;
-    border-top: 6px solid #9aa3ae;
+    image: url(:/Drcom/images/arrow_down_dark.png);
+    width: 10px;
+    height: 6px;
     margin-right: 6px;
 }
 
@@ -332,4 +331,54 @@ NavDialog QPushButton:hover {
 
 NavDialog QPushButton:pressed {
     background: #22252b;
+}
+
+/* ---------- 时长 / 时间输入（唤醒模式） ---------- */
+QSpinBox, QTimeEdit {
+    background: #2a2c33;
+    border: 1px solid #3a3d47;
+    border-radius: 8px;
+    padding: 5px 8px;
+    font-size: 13px;
+    color: #e6e8ec;
+    selection-background-color: #3d7bd6;
+    selection-color: #ffffff;
+}
+
+QSpinBox:hover, QTimeEdit:hover {
+    border-color: #3d7bd6;
+}
+
+QSpinBox:focus, QTimeEdit:focus {
+    border-color: #3d7bd6;
+    background: #23252b;
+}
+
+QSpinBox:disabled, QTimeEdit:disabled {
+    background: #24262c;
+    color: #7c8089;
+    border-color: #2f323a;
+}
+
+QSpinBox::up-button, QTimeEdit::up-button,
+QSpinBox::down-button, QTimeEdit::down-button {
+    subcontrol-origin: border;
+    width: 20px;
+    border: none;
+    background: transparent;
+}
+
+QSpinBox::up-button, QTimeEdit::up-button { subcontrol-position: top right; margin-top: 4px; margin-right: 4px; }
+QSpinBox::down-button, QTimeEdit::down-button { subcontrol-position: bottom right; margin-bottom: 4px; margin-right: 4px; }
+
+QSpinBox::up-arrow, QTimeEdit::up-arrow {
+    image: url(:/Drcom/images/arrow_up_dark.png);
+    width: 10px;
+    height: 6px;
+}
+
+QSpinBox::down-arrow, QTimeEdit::down-arrow {
+    image: url(:/Drcom/images/arrow_down_dark.png);
+    width: 10px;
+    height: 6px;
 }

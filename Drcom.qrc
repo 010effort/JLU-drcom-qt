@@ -2,5 +2,9 @@
     <qresource prefix="Drcom">
         <file>style.qss</file>
         <file>style_dark.qss</file>
+        <file>images/arrow_down_light.png</file>
+        <file>images/arrow_up_light.png</file>
+        <file>images/arrow_down_dark.png</file>
+        <file>images/arrow_up_dark.png</file>
     </qresource>
 </RCC>
