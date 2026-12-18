@@ -21,6 +21,10 @@ QString encrypt(const QString &plainText);
 // 解密 token；失败（密钥不匹配 / 数据篡改 / 跨机器）返回空字符串
 QString decrypt(const QString &token);
 
+// 仅用本机密钥文件（enc1:）加解密、不触碰系统钥匙串；供 --self-test 等场景使用
+QString encryptLocal(const QString &plainText);
+QString decryptLocal(const QString &token);
+
 // 清除系统钥匙串 / secret-tool 中保存的条目（关闭“记住密码”时调用）
 void forget();
 

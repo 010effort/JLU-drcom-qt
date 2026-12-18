@@ -191,9 +191,16 @@ void DrcomClient::run()
     socket.writeDatagram(challenge, server, m_cfg.port);
 
     QByteArray resp;
-    if (m_stop.load() || !waitForPacket(socket, resp, 3000)) {
-        emit loginFailed(m_stop.load() ? ErrUserTerminated : ErrChallenge,
-                         errorMessage(m_stop.load() ? ErrUserTerminated : ErrChallenge));
+    if (m_stop.load()) {                     // 尚未认证成功时被注销/取消：按正常注销处理，不报「认证失败」
+        emit loggedOut();
+        m_running.store(false);
+        return;
+    }
+    if (!waitForPacket(socket, resp, 3000)) {
+        if (m_stop.load())
+            emit loggedOut();
+        else
+            emit loginFailed(ErrChallenge, errorMessage(ErrChallenge));
         m_running.store(false);
         return;
     }
@@ -208,7 +215,7 @@ void DrcomClient::run()
 
     // 3. Login
     if (!interruptibleWait(200)) {           // 与官方客户端一致，等待 0.2 秒
-        emit loginFailed(ErrUserTerminated, errorMessage(ErrUserTerminated));
+        emit loggedOut();
         m_running.store(false);
         return;
     }
@@ -216,8 +223,10 @@ void DrcomClient::run()
     socket.writeDatagram(loginPacket, server, m_cfg.port);
 
     if (!waitForPacket(socket, resp, 3000)) {
-        emit loginFailed(m_stop.load() ? ErrUserTerminated : ErrTimeout,
-                         errorMessage(m_stop.load() ? ErrUserTerminated : ErrTimeout));
+        if (m_stop.load())
+            emit loggedOut();
+        else
+            emit loginFailed(ErrTimeout, errorMessage(ErrTimeout));
         m_running.store(false);
         return;
     }
@@ -228,7 +237,8 @@ void DrcomClient::run()
         return;
     }
     if (r0 == 0x05) {
-        const int code = (resp.size() > 4) ? static_cast<unsigned char>(resp.at(4)) : ErrUnknown;
+        const int code = (resp.size() > 4) ? static_cast<unsigned char>(resp.at(4))
+                                          : static_cast<int>(ErrUnknown);
         emit loginFailed(code, errorMessage(code));
         m_running.store(false);
         return;

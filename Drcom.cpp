@@ -87,6 +87,8 @@ Drcom::Drcom(QWidget *parent)
             ui.chkRemember->setChecked(true);
     });
     connect(ui.chkRemember, &QCheckBox::toggled, this, [this](bool on) {
+        if (m_loadingSettings)
+            return;
         if (!on) {
             ui.chkAuto->setChecked(false);
             // 取消“记住密码”立即清除已保存的加密密码与系统钥匙串条目
@@ -102,12 +104,16 @@ Drcom::Drcom(QWidget *parent)
     connect(ui.chkReconnect, &QCheckBox::toggled, this, [this](bool on) {
         if (!on)
             cancelReconnect();
+        if (!m_loadingSettings)
+            saveCheckStates();          // 立即持久化，避免掉线时仍按旧配置自动重连
     });
 
     // ---- 保持唤醒 / 屏幕常亮 / 开机自启 ----
     connect(ui.chkAwake, &QCheckBox::toggled, this, [this](bool on) {
         if (!on)
             ui.chkAwakeDisplay->setChecked(false);
+        if (m_loadingSettings)
+            return;
         updateAwakeModeControls();
         setKeepAwakeState();
         saveCheckStates();
@@ -117,10 +123,14 @@ Drcom::Drcom(QWidget *parent)
     connect(ui.chkAwakeDisplay, &QCheckBox::toggled, this, [this](bool on) {
         if (on)
             ui.chkAwake->setChecked(true);
+        if (m_loadingSettings)
+            return;
         setKeepAwakeState();
         saveCheckStates();
     });
     connect(ui.comboAwakeMode, &QComboBox::currentIndexChanged, this, [this](int) {
+        if (m_loadingSettings)
+            return;
         updateAwakeModeControls();
         setKeepAwakeState();
         saveCheckStates();
@@ -129,16 +139,22 @@ Drcom::Drcom(QWidget *parent)
                 m_actAwakeMode[i]->setChecked(ui.comboAwakeMode->currentIndex() == i);
     });
     connect(ui.spinAwakeMinutes, &QSpinBox::valueChanged, this, [this](int) {
+        if (m_loadingSettings)
+            return;
         if (ui.chkAwake->isChecked() && ui.comboAwakeMode->currentIndex() == 1)
             setKeepAwakeState();
         saveCheckStates();
     });
     connect(ui.timeAwakeUntil, &QTimeEdit::timeChanged, this, [this](const QTime &) {
+        if (m_loadingSettings)
+            return;
         if (ui.chkAwake->isChecked() && ui.comboAwakeMode->currentIndex() == 2)
             setKeepAwakeState();
         saveCheckStates();
     });
     connect(ui.chkAutoStart, &QCheckBox::toggled, this, [this](bool on) {
+        if (m_loadingSettings)
+            return;
         setAutoStart(on);
         saveCheckStates();
     });
@@ -234,6 +250,8 @@ Drcom::Drcom(QWidget *parent)
 
 Drcom::~Drcom()
 {
+    if (m_awakeApplied)
+        Platform::setKeepAwake(false, false);   // 退出前主动释放保持唤醒（Linux 结束 systemd-inhibit 进程组）
     if (m_client)
         m_client->requestStop();
 }
@@ -311,6 +329,7 @@ bool Drcom::attemptLogin(bool silent, bool fromReconnect)
         QMessageBox::warning(this, QStringLiteral("提示"),
                              QStringLiteral("密码加密保存失败，本次密码未写入配置文件。"));
 
+    m_silentLogin = silent;   // 静默自动登录/自动重连：失败时不重复弹托盘通知
     m_client->startLogin(account, password, QByteArray::fromHex(mac.toLatin1()), buildConfig());
     return true;
 }
@@ -362,7 +381,7 @@ void Drcom::handleDropped()
 {
     if (m_reconnectArmed)
         return;                       // 已在重连流程中
-    if (!m_settings.value(QStringLiteral("conf/autoReconnect"), true).toBool())
+    if (!ui.chkReconnect->isChecked())   // 以界面开关为准（取消勾选即持久化）
         return;
     if (!hasSavedCredentials())
         return;                       // 没有可用凭据，无法自动重连
@@ -401,7 +420,7 @@ void Drcom::onReconnectTick()
     if (attemptLogin(true, true))
         m_reconnectDelay = qMin(m_reconnectDelay * 2, 60);   // 下次失败间隔翻倍
     else
-        scheduleReconnect();
+        cancelReconnect();            // 账号/密码/MAC 校验不通过，继续重试没有意义
 }
 
 // ------------------------------------------------------------------
@@ -451,7 +470,8 @@ void Drcom::onClientLoginFailed(int code, const QString &message)
             scheduleReconnect();
     }
 
-    showTrayMessage(QStringLiteral("认证失败"), message, QSystemTrayIcon::Warning);
+    if (!m_silentLogin)   // 静默自动重连失败只更新状态栏，不反复弹托盘通知
+        showTrayMessage(QStringLiteral("认证失败"), message, QSystemTrayIcon::Warning);
     if (isVisible() && !m_reconnectArmed) {
         QMessageBox::warning(this, QStringLiteral("认证失败"), message);
     }
@@ -601,6 +621,9 @@ void Drcom::detectMac()
 // ------------------------------------------------------------------
 void Drcom::loadSettings()
 {
+    // 加载期间抑制控件信号的副作用：不写回配置、不重建自启项、不反复应用唤醒；加载完成后统一应用一次
+    m_loadingSettings = true;
+
     ui.editAccount->setText(m_settings.value(QStringLiteral("conf/account")).toString());
 
     // 密码：新格式为加密 token（conf/passwordEnc），跨平台由 SecretStore 解密；
@@ -629,7 +652,7 @@ void Drcom::loadSettings()
     ui.chkRemember->setChecked(m_settings.value(QStringLiteral("conf/remember"), false).toBool());
     ui.chkAuto->setChecked(m_settings.value(QStringLiteral("conf/autoLogin"), false).toBool());
     ui.chkReconnect->setChecked(m_settings.value(QStringLiteral("conf/autoReconnect"), true).toBool());
-    // 先恢复唤醒模式控件，再恢复勾选（勾选会触发状态应用）
+    // 先恢复唤醒模式控件，再恢复勾选
     ui.comboAwakeMode->setCurrentIndex(
         m_settings.value(QStringLiteral("conf/awakeMode"), 0).toInt());
     ui.spinAwakeMinutes->setValue(
@@ -645,6 +668,18 @@ void Drcom::loadSettings()
         m_settings.value(QStringLiteral("conf/autoStart"), false).toBool()
         && Platform::isAutoStartEnabled());
 
+    m_loadingSettings = false;
+
+    // 加载完成：统一应用一次界面/系统状态并同步托盘菜单
+    updateAwakeModeControls();
+    setKeepAwakeState();
+    if (m_actAwakeToggle)
+        m_actAwakeToggle->setChecked(ui.chkAwake->isChecked());
+    for (int i = 0; i < 3; ++i)
+        if (m_actAwakeMode[i])
+            m_actAwakeMode[i]->setChecked(ui.comboAwakeMode->currentIndex() == i);
+    saveCheckStates();   // 与磁盘配置对齐（例如系统里的自启项被外部删除时同步为未勾选）
+
     ui.appSubLabel->setText(QStringLiteral("Dr.COM 校园网认证客户端 · 服务器 %1:%2")
                                 .arg(m_settings.value(QStringLiteral("conf/server"),
                                                      QString::fromLatin1(kDefaultServer)).toString())
@@ -657,16 +692,25 @@ bool Drcom::saveCredentials()
     m_settings.remove(QStringLiteral("conf/password"));   // 不再写入明文密码
     bool ok = true;
     if (ui.chkRemember->isChecked()) {
-        const QString token = SecretStore::encrypt(ui.editPassword->text());
-        if (token.isEmpty()) {
-            m_settings.remove(QStringLiteral("conf/passwordEnc"));
-            ok = false;
-        } else {
-            m_settings.setValue(QStringLiteral("conf/passwordEnc"), token);
+        const QString plain = ui.editPassword->text();
+        const QString existing = m_settings.value(QStringLiteral("conf/passwordEnc")).toString();
+        // 密码未变则复用已有密文，避免每次登录/自动重连都重写 DPAPI 密文或系统钥匙串条目
+        if (!(SecretStore::isToken(existing) && SecretStore::decrypt(existing) == plain)) {
+            const QString token = SecretStore::encrypt(plain);
+            if (token.isEmpty()) {
+                m_settings.remove(QStringLiteral("conf/passwordEnc"));
+                ok = false;
+            } else {
+                m_settings.setValue(QStringLiteral("conf/passwordEnc"), token);
+            }
         }
     } else {
-        m_settings.remove(QStringLiteral("conf/passwordEnc"));
-        SecretStore::forget();
+        if (m_settings.contains(QStringLiteral("conf/passwordEnc"))
+            || m_settings.contains(QStringLiteral("conf/password"))) {
+            m_settings.remove(QStringLiteral("conf/passwordEnc"));
+            m_settings.remove(QStringLiteral("conf/password"));
+            SecretStore::forget();
+        }
     }
     m_settings.setValue(QStringLiteral("conf/mac"), normalizeMac(ui.editMac->text()));
     m_settings.sync();
@@ -675,6 +719,8 @@ bool Drcom::saveCredentials()
 
 void Drcom::saveCheckStates()
 {
+    if (m_loadingSettings)
+        return;
     m_settings.setValue(QStringLiteral("conf/remember"), ui.chkRemember->isChecked());
     m_settings.setValue(QStringLiteral("conf/autoLogin"), ui.chkAuto->isChecked());
     m_settings.setValue(QStringLiteral("conf/autoReconnect"), ui.chkReconnect->isChecked());
@@ -765,13 +811,19 @@ void Drcom::showTrayMessage(const QString &title, const QString &msg,
 // ------------------------------------------------------------------
 void Drcom::setKeepAwakeState()
 {
-    // 先停表并释放之前的保持状态（跨平台，见 Platform.cpp）
     if (m_awakeTimer)
         m_awakeTimer->stop();
-    Platform::setKeepAwake(false, false);
 
-    if (!ui.chkAwake->isChecked()) {
-        updateAwakeHint();          // 显示「未启用」
+    const bool active = ui.chkAwake->isChecked();
+    const bool display = ui.chkAwakeDisplay->isChecked();
+
+    if (!active) {
+        if (m_awakeApplied) {          // 只在真正应用过时才释放（跨平台，见 Platform.cpp）
+            Platform::setKeepAwake(false, false);
+            m_awakeApplied = false;
+            m_awakeDisplayApplied = false;
+        }
+        updateAwakeHint();             // 显示「未启用」
         return;
     }
 
@@ -786,9 +838,13 @@ void Drcom::setKeepAwakeState()
         m_awakeEnd = end;
     }
 
-// 应用系统保持唤醒（Windows: SetThreadExecutionState；
-// macOS: caffeinate；Linux: systemd-inhibit）
-    Platform::setKeepAwake(true, ui.chkAwakeDisplay->isChecked());
+    // 应用系统保持唤醒（Windows: SetThreadExecutionState；macOS: caffeinate；Linux: systemd-inhibit）
+    // 仅在开关或「屏幕常亮」变化时才重新申请，避免仅修改时长/模式时反复重启 caffeinate / systemd-inhibit
+    if (!m_awakeApplied || display != m_awakeDisplayApplied) {
+        Platform::setKeepAwake(true, display);
+        m_awakeApplied = true;
+        m_awakeDisplayApplied = display;
+    }
 
     updateAwakeHint();
     if (mode != 0 && m_awakeTimer)

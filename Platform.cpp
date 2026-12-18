@@ -21,6 +21,11 @@
 #pragma comment(lib, "advapi32.lib")
 #endif
 
+#ifdef Q_OS_LINUX
+#include <signal.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 // ============================================================================
@@ -32,10 +37,17 @@ void stopInhibitor()
 {
     if (!g_inhibitProc)
         return;
+#ifdef Q_OS_LINUX
+    // systemd-inhibit 以 setsid() 启动，自身为进程组组长；按进程组结束，连带 sh / sleep
+    const qint64 pid = g_inhibitProc->processId();
+    if (pid > 0)
+        ::kill(-static_cast<pid_t>(pid), SIGTERM);
+#endif
     if (g_inhibitProc->state() != QProcess::NotRunning) {
         g_inhibitProc->terminate();
         if (!g_inhibitProc->waitForFinished(1500))
             g_inhibitProc->kill();
+        g_inhibitProc->waitForFinished(500);
     }
     delete g_inhibitProc;
     g_inhibitProc = nullptr;
@@ -142,7 +154,8 @@ bool winCreateTask()
         "<Actions Context=\"Author\"><Exec><Command>%2</Command>"
         "<WorkingDirectory>%3</WorkingDirectory></Exec></Actions>"
         "</Task>")
-                            .arg(sid, exe, workDir);
+                            .arg(sid.toHtmlEscaped(), exe.toHtmlEscaped(),
+                                 workDir.toHtmlEscaped());
 
     // utf-16le + BOM 写入临时文件（schtasks /XML 的推荐编码）
     const QString xmlPath =
@@ -198,6 +211,7 @@ QString desktopExecQuote(QString path)
     path.replace(QLatin1Char('"'), QStringLiteral("\\\""));
     path.replace(QLatin1Char('$'), QStringLiteral("\\$"));
     path.replace(QLatin1Char('`'), QStringLiteral("\\`"));
+    path.replace(QLatin1Char('%'), QStringLiteral("%%"));   // .desktop Exec 字段：% 须转义为 %%
     return QStringLiteral("\"%1\"").arg(path);
 }
 #endif
@@ -236,6 +250,7 @@ void setKeepAwake(bool on, bool keepDisplay)
     g_inhibitProc = new QProcess;
     g_inhibitProc->start(caff, args);
 #elif defined(Q_OS_UNIX)
+    Q_UNUSED(keepDisplay)
     stopInhibitor();
     if (!on)
         return;
@@ -248,6 +263,8 @@ void setKeepAwake(bool on, bool keepDisplay)
         "while kill -0 %1 2>/dev/null; do sleep 10; done")
                                .arg(QCoreApplication::applicationPid());
     g_inhibitProc = new QProcess;
+    // 独立会话/进程组：停止时可按进程组结束，sh 与其 sleep 子进程不会残留
+    g_inhibitProc->setChildProcessModifier([] { ::setsid(); });
     g_inhibitProc->start(inhibit, {
         QStringLiteral("--what=idle:sleep"),
         QStringLiteral("--who=DrcomJLU"),

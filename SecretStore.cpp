@@ -218,9 +218,10 @@ QByteArray loadKeyFile(bool create)
     QFile wf(path);
     if (!wf.open(QIODevice::WriteOnly | QIODevice::Truncate))
         return {};
+    // 先收紧权限（仅当前用户可读写）再写入密钥，避免短暂的宽松权限窗口
+    wf.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     wf.write(k);
     wf.close();
-    wf.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     return k;
 }
 
@@ -368,6 +369,22 @@ QString decrypt(const QString &token)
     if (token.startsWith(QStringLiteral("enc1:")))
         return enc1Decrypt(token.mid(5));
     return {};
+}
+
+// 仅使用本机密钥文件（enc1:）加解密，不读写系统钥匙串 —— 供 --self-test 使用，
+// 避免自检覆盖或清除用户真实保存的密码条目
+QString encryptLocal(const QString &plainText)
+{
+    if (plainText.isEmpty())
+        return {};
+    return enc1Encrypt(plainText);
+}
+
+QString decryptLocal(const QString &token)
+{
+    if (!token.startsWith(QStringLiteral("enc1:")))
+        return {};
+    return enc1Decrypt(token.mid(5));
 }
 
 void forget()

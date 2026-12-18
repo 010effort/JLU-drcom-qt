@@ -76,6 +76,8 @@ private:
     UiState m_state = StateOffline;
     QString m_onlineIp;
     bool m_closing = false;
+    bool m_loadingSettings = false;         // loadSettings 期间抑制控件信号的回写/副作用
+    bool m_silentLogin = false;             // 本次登录为静默自动登录/自动重连
 
     // ---- 自动重连（心跳掉线后触发） ----
     QTimer *m_reconnectTimer = nullptr;    // 自动重连定时器（退避）
@@ -85,6 +87,8 @@ private:
     // ---- 保持唤醒（Awake 式三模式） ----
     QTimer *m_awakeTimer = nullptr;        // 1 秒倒计时（时长/直到模式）
     QDateTime m_awakeEnd;                  // 结束时刻（时长/直到模式）
+    bool m_awakeApplied = false;           // 当前系统是否已应用保持唤醒
+    bool m_awakeDisplayApplied = false;    // 当前已应用的是否包含屏幕常亮
 
     // ---- 托盘唤醒控制 ----
     QAction *m_actAwakeToggle = nullptr;   // 托盘「保持唤醒」开关

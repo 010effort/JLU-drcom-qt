@@ -32,8 +32,17 @@ int main(int argc, char *argv[])
     // 校验密码加密/解密往返、防篡改，结果写入自检文件（默认临时目录）
     if (app.arguments().contains(QStringLiteral("--self-test"))) {
         const QString secret = QStringLiteral("JluTest#2026");
+#ifdef Q_OS_WIN
+        // Windows DPAPI 无状态，不会改动已有密文
         const QString token = SecretStore::encrypt(secret);
-        const QString back = SecretStore::decrypt(token);
+        auto dec = [](const QString &t) { return SecretStore::decrypt(t); };
+#else
+        // 非 Windows 平台 encrypt() 会写入系统钥匙串（service/account 与真实密码相同会将其覆盖），
+        // 自检改用只依赖本地密钥文件的 enc1 路径，不触碰用户真实凭据
+        const QString token = SecretStore::encryptLocal(secret);
+        auto dec = [](const QString &t) { return SecretStore::decryptLocal(t); };
+#endif
+        const QString back = dec(token);
         const bool encrypted = SecretStore::isToken(token) && token != secret;
         const bool roundtrip = !token.isEmpty() && back == secret;
 
@@ -46,7 +55,7 @@ int main(int argc, char *argv[])
             if (!blob.isEmpty()) {
                 blob[blob.size() / 2] = static_cast<char>(blob.at(blob.size() / 2) ^ 0x01);
                 tamperRejected =
-                    SecretStore::decrypt(prefix + QString::fromLatin1(blob.toBase64())).isEmpty();
+                    dec(prefix + QString::fromLatin1(blob.toBase64())).isEmpty();
             }
         }
 
@@ -65,7 +74,6 @@ int main(int argc, char *argv[])
         QFile f(outPath);
         if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
             f.write(out.toUtf8());
-        SecretStore::forget();
         return (encrypted && roundtrip && tamperRejected) ? 0 : 1;
     }
 
